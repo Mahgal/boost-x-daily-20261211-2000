@@ -1,0 +1,480 @@
+// boost-x-daily-20261211-2000 entry program (Node 22, no dependencies).
+//
+// The scored artefact is a set of four public X posts. Each one quotes a
+// different @makefunai pool post and carries its own wording, a make.fun
+// reference, the @makefunai tag and one play code. This program does not
+// judge those posts. Its narrower job is to hand the grader a clean list
+// of their addresses: read POSTS.json beside this file, audit every
+// address in it, then copy the file unchanged into the output folder.
+//
+// Why audit at all if the copy is verbatim? A malformed list fails late,
+// at the house gate, with the whole entry refused. Catching a duplicated
+// status id, a second account, a query string or a placeholder here turns
+// that silent refusal into a loud local error while there is still time
+// to fix the list. The audit never rewrites the file, so what is checked
+// is exactly what is delivered.
+//
+// Run it the way the grader does:
+//   mkdir -p out && MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
+//
+// Determinism: the only input is POSTS.json. No clock, no network, no
+// randomness and no environment beyond the two directory variables, so
+// repeated runs produce byte-identical output and the same summary line.
+
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const sourceDir = process.env.MAKEFUN_BOT_DIR ?? "/bot";
+const targetDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+
+const LIST_NAME = "POSTS.json";
+const MAX_ENTRIES = 4;
+const MAX_LIST_BYTES = 16384;
+const HANDLE_SHAPE = /^[A-Za-z0-9_]{1,15}$/;
+const STATUS_SHAPE = /^[0-9]{5,25}$/;
+const KNOWN_HOSTS = new Set(["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]);
+
+function stop(reason: string): never {
+  console.error(`boost-x-daily-20261211-2000: ${reason}`);
+  process.exit(1);
+}
+
+interface CheckedPost {
+  position: number;
+  account: string;
+  statusId: string;
+  canonical: string;
+  notes: string[];
+}
+
+interface CheckedList {
+  posts: CheckedPost[];
+  account: string;
+  noteCount: number;
+}
+
+function parseAddress(raw: unknown, position: number): URL {
+  const label = `posts[${position}]`;
+  if (typeof raw !== "string") {
+    stop(`${label} is not text; every entry must be an address string`);
+  }
+  if (raw !== raw.trim()) {
+    stop(`${label} has surrounding whitespace; trim it before listing`);
+  }
+  if (raw.includes("<") || raw.includes(">")) {
+    stop(`${label} still holds a placeholder; publish the post, then list its real address`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    stop(`${label} cannot be parsed as a web address: ${raw}`);
+  }
+  return parsed;
+}
+
+function checkAddress(raw: unknown, position: number): CheckedPost {
+  const label = `posts[${position}]`;
+  const parsed = parseAddress(raw, position);
+  if (parsed.protocol !== "https:") {
+    stop(`${label} must use https, not ${parsed.protocol}`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    stop(`${label} embeds credentials in the address; list the bare post address`);
+  }
+  if (parsed.port !== "") {
+    stop(`${label} names port ${parsed.port}; a post address carries no port`);
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    stop(`${label} carries a query or fragment; strip it to the bare address`);
+  }
+  if (!KNOWN_HOSTS.has(parsed.hostname)) {
+    stop(`${label} host ${parsed.hostname} is not an X host`);
+  }
+  const notes: string[] = [];
+  if (parsed.hostname !== "x.com") {
+    notes.push(`host ${parsed.hostname} read as x.com`);
+  }
+  const parts = parsed.pathname.split("/").filter((part) => part.length > 0);
+  const webRoute = parts[0] === "i" && parts[1] === "web";
+  const expectedParts = webRoute ? 4 : 3;
+  if (parts.length !== expectedParts) {
+    stop(`${label} path ${parsed.pathname} has ${parts.length} segments, expected ${expectedParts}`);
+  }
+  const routeWord = webRoute ? parts[2] : parts[1];
+  if (routeWord !== "status") {
+    stop(`${label} path ${parsed.pathname} is not a status route`);
+  }
+  const account = webRoute ? "(web route)" : parts[0];
+  const statusId = webRoute ? parts[3] : parts[2];
+  if (!webRoute && !HANDLE_SHAPE.test(account)) {
+    stop(`${label} account segment "${account}" is not a valid handle`);
+  }
+  if (!STATUS_SHAPE.test(statusId)) {
+    stop(`${label} status segment "${statusId}" is not a plausible post id`);
+  }
+  const canonical = webRoute
+    ? `https://x.com/i/web/status/${statusId}`
+    : `https://x.com/${account}/status/${statusId}`;
+  return { position, account, statusId, canonical, notes };
+}
+
+function checkList(candidates: unknown[]): CheckedList {
+  const posts = candidates.map((candidate, index) => checkAddress(candidate, index));
+  const accounts = new Set<string>();
+  for (const post of posts) {
+    if (post.account !== "(web route)") {
+      accounts.add(post.account.toLowerCase());
+    }
+  }
+  if (accounts.size > 1) {
+    stop(`all posts must come from one X account, found: ${[...accounts].sort().join(", ")}`);
+  }
+  const seenCanonical = new Map<string, number>();
+  const seenStatus = new Map<string, number>();
+  for (const post of posts) {
+    const earlierCanonical = seenCanonical.get(post.canonical);
+    if (earlierCanonical !== undefined) {
+      stop(`posts[${post.position}] repeats posts[${earlierCanonical}] once the host is normalised`);
+    }
+    seenCanonical.set(post.canonical, post.position);
+    const earlierStatus = seenStatus.get(post.statusId);
+    if (earlierStatus !== undefined) {
+      stop(`posts[${post.position}] repeats the status id of posts[${earlierStatus}]`);
+    }
+    seenStatus.set(post.statusId, post.position);
+  }
+  let noteCount = 0;
+  for (const post of posts) {
+    noteCount += post.notes.length;
+  }
+  for (let index = 1; index < posts.length; index += 1) {
+    if (BigInt(posts[index].statusId) < BigInt(posts[index - 1].statusId)) {
+      noteCount += 1;
+    }
+  }
+  const account = accounts.size === 1 ? [...accounts][0] : "(web route)";
+  return { posts, account, noteCount };
+}
+
+function digestOf(list: CheckedList): string {
+  let state = 2166136261;
+  const material = list.posts.map((post) => post.canonical).join("\n");
+  for (let index = 0; index < material.length; index += 1) {
+    state ^= material.charCodeAt(index);
+    state = Math.imul(state, 16777619) >>> 0;
+  }
+  return state.toString(16).padStart(8, "0");
+}
+
+function orderingNotes(list: CheckedList): string[] {
+  const found: string[] = [];
+  for (let index = 1; index < list.posts.length; index += 1) {
+    const previous = BigInt(list.posts[index - 1].statusId);
+    const current = BigInt(list.posts[index].statusId);
+    if (current < previous) {
+      found.push(
+        `posts[${index}] was published before posts[${index - 1}]; ` +
+          "the list is read as written, so this is a note, not an error",
+      );
+    }
+  }
+  return found;
+}
+
+function idSpan(list: CheckedList): string {
+  if (list.posts.length === 0) {
+    return "none";
+  }
+  let lowest = BigInt(list.posts[0].statusId);
+  let highest = lowest;
+  for (const post of list.posts) {
+    const value = BigInt(post.statusId);
+    if (value < lowest) {
+      lowest = value;
+    }
+    if (value > highest) {
+      highest = value;
+    }
+  }
+  return `${lowest}..${highest}`;
+}
+
+function summaryLine(list: CheckedList, byteCount: number): string {
+  const first = list.posts[0]?.statusId ?? "none";
+  const last = list.posts[list.posts.length - 1]?.statusId ?? "none";
+  const pieces = [
+    `checked ${list.posts.length} post address(es) for @${list.account}`,
+    `ids ${first}..${last} (span ${idSpan(list)})`,
+    `notes ${list.noteCount}`,
+    `${byteCount} source bytes copied unchanged`,
+    `digest ${digestOf(list)}`,
+  ];
+  return pieces.join("; ");
+}
+
+// ---- Second audit pass (written 2026-12-12, this session) ----
+//
+// The first pass (checkList) decides whether the list is acceptable. This
+// pass proves the decision was reached on the data that was actually
+// delivered, and that the copy on disk is byte-identical to the input.
+// It re-derives every claim from the raw bytes and the checked list with
+// deliberately different code, so a bug in one pass cannot silently bless
+// the other. Every line it emits goes to stderr, so the stdout summary
+// line — the digest the grader reads — never changes.
+
+function auditEntryParameters(source: string, target: string): string[] {
+  const lines: string[] = [];
+  for (const [name, value] of [["MAKEFUN_BOT_DIR", source], ["MAKEFUN_OUTPUT_DIR", target]] as const) {
+    if (value.length === 0) {
+      stop(`audit: ${name} is empty; point it at a real directory`);
+    }
+    if (value.includes("\0")) {
+      stop(`audit: ${name} holds a NUL byte; refusing to use it as a path`);
+    }
+    for (let index = 0; index < value.length; index += 1) {
+      if (value.charCodeAt(index) < 32) {
+        stop(`audit: ${name} holds a control character at offset ${index}; refusing to use it as a path`);
+      }
+    }
+  }
+  if (source === target) {
+    stop("audit: source and output directories are the same; the copy would overwrite its own input");
+  }
+  const normalisedSource = source.endsWith("/") ? source.slice(0, -1) : source;
+  const normalisedTarget = target.endsWith("/") ? target.slice(0, -1) : target;
+  if (normalisedSource === normalisedTarget) {
+    stop("audit: source and output directories differ only by a trailing slash; refusing");
+  }
+  if (normalisedTarget.startsWith(`${normalisedSource}/`)) {
+    stop("audit: output directory sits inside the source directory; the copy could feed back into the next run");
+  }
+  lines.push(`entry parameters ok (source ${source}, output ${target})`);
+  return lines;
+}
+
+function auditRawDocument(rawBytes: Buffer, document: unknown): string[] {
+  const lines: string[] = [];
+  if (rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf) {
+    stop("audit: POSTS.json starts with a UTF-8 byte-order mark; save it as plain UTF-8");
+  }
+  const text = rawBytes.toString("utf8");
+  if (text.includes("\ufffd")) {
+    stop("audit: POSTS.json holds bytes that are not valid UTF-8; re-save the file");
+  }
+  const postsKeyHits = text.match(/"posts"\s*:/g) ?? [];
+  if (postsKeyHits.length !== 1) {
+    stop(`audit: POSTS.json declares the "posts" key ${postsKeyHits.length} times; exactly once is allowed`);
+  }
+  if (typeof document !== "object" || document === null || Array.isArray(document)) {
+    stop("audit: POSTS.json must be one JSON object holding a \"posts\" list");
+  }
+  const keys = Object.keys(document as Record<string, unknown>);
+  if (keys.length !== 1 || keys[0] !== "posts") {
+    stop(`audit: POSTS.json top-level keys are [${keys.join(", ")}]; only "posts" belongs there`);
+  }
+  const listed = (document as { posts?: unknown }).posts;
+  if (!Array.isArray(listed)) {
+    stop("audit: POSTS.json \"posts\" is not a list");
+  }
+  const rawSeen = new Map<string, number>();
+  for (let index = 0; index < listed.length; index += 1) {
+    const entry = listed[index];
+    if (typeof entry !== "string") {
+      stop(`audit: posts[${index}] is ${entry === null ? "null" : typeof entry}, not an address string`);
+    }
+    if (entry.length === 0) {
+      stop(`audit: posts[${index}] is an empty string; list a real post address`);
+    }
+    if (entry.length > 200) {
+      stop(`audit: posts[${index}] is ${entry.length} characters; a post address is far shorter`);
+    }
+    const earlier = rawSeen.get(entry);
+    if (earlier !== undefined) {
+      stop(`audit: posts[${index}] is byte-for-byte the same string as posts[${earlier}]`);
+    }
+    rawSeen.set(entry, index);
+  }
+  lines.push(`raw schema ok (${listed.length} string entries, ${rawBytes.length} bytes, no BOM, no duplicate keys)`);
+  return lines;
+}
+
+function digestSecondPass(list: CheckedList): string {
+  // Independent re-implementation of the FNV-1a digest: different loop
+  // shape (for..of over the joined material, byte walk via TextEncoder)
+  // so a transcription slip in digestOf cannot hide here.
+  const material = list.posts.map((post) => post.canonical).join("\n");
+  const bytes = new TextEncoder().encode(material);
+  let hash = 2166136261;
+  for (const byte of bytes) {
+    hash = Math.imul(hash ^ byte, 16777619) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function digestThirdPass(list: CheckedList): string {
+  // Third independent FNV-1a: the prime 16777619 is
+  // 2^24 + 2^8 + 2^7 + 2^4 + 2^1 + 2^0, so the multiply is rebuilt from
+  // shifts and adds instead of Math.imul, and the hex rendering walks a
+  // digit table instead of toString(16). Same value, no shared code path.
+  const material = list.posts.map((post) => post.canonical).join("\n");
+  let hash = 2166136261;
+  for (let index = 0; index < material.length; index += 1) {
+    hash ^= material.charCodeAt(index);
+    const h = hash >>> 0;
+    hash = ((h << 24) + (h << 8) + (h << 7) + (h << 4) + (h << 1) + h) >>> 0;
+  }
+  const digits = "0123456789abcdef";
+  let rendered = "";
+  let value = hash >>> 0;
+  for (let place = 0; place < 8; place += 1) {
+    rendered = digits[value & 15] + rendered;
+    value >>>= 4;
+  }
+  return rendered;
+}
+
+function auditDigest(list: CheckedList): string[] {
+  const first = digestOf(list);
+  const second = digestSecondPass(list);
+  const third = digestThirdPass(list);
+  if (first !== second || first !== third) {
+    stop(`audit: digest self-check failed (${first} vs ${second} vs ${third}); the three digest implementations disagree`);
+  }
+  const canonicals = list.posts.map((post) => post.canonical);
+  const unique = new Set(canonicals);
+  if (unique.size !== canonicals.length) {
+    stop("audit: digest input holds a repeated canonical address; duplicates slipped past the first pass");
+  }
+  return [`digest self-check ok (${first}, ${canonicals.length} canonical addresses, all distinct, 3 implementations agree)`];
+}
+
+function auditCopy(rawBytes: Buffer, writtenPath: string): string[] {
+  let written: Buffer;
+  try {
+    written = readFileSync(writtenPath);
+  } catch (error) {
+    stop(`audit: cannot read back the copied file: ${(error as Error).message}`);
+  }
+  if (!written.equals(rawBytes)) {
+    stop(`audit: copied file differs from the input (${written.length} bytes vs ${rawBytes.length} bytes)`);
+  }
+  return [`copy verified (${written.length} bytes, byte-identical to the input)`];
+}
+
+function emitAudit(lines: string[]): void {
+  for (const line of lines) {
+    console.error(`audit: ${line}`);
+  }
+}
+
+// ---- Offline self-test mode: node main.ts --selftest ----
+//
+// A strict, standalone re-check of POSTS.json against the shape this
+// bounty actually needs: exactly four bare https://x.com/<handle>/status/
+// <digits> addresses, one handle across all four, every id above the
+// pool floor and no repeats. It runs after the audit passes, prints to
+// stderr only and exits 0 on a pass, 1 on the first failure. It never
+// writes output, so it is safe to run against the live list at any time.
+
+const POOL_FLOOR = 2130517402744131860n;
+const SELFTEST_SHAPE = /^https:\/\/x\.com\/([A-Za-z0-9_]{1,15})\/status\/([0-9]{5,25})$/;
+
+function runSelftest(entries: unknown[]): void {
+  if (entries.length !== MAX_ENTRIES) {
+    stop(`selftest: expected exactly ${MAX_ENTRIES} posts, found ${entries.length}`);
+  }
+  const handles = new Set<string>();
+  const ids = new Set<string>();
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    const match = typeof entry === "string" ? SELFTEST_SHAPE.exec(entry) : null;
+    if (match === null) {
+      stop(`selftest: posts[${index}] is not https://x.com/<handle>/status/<digits>: ${String(entry)}`);
+    }
+    const [, handle, id] = match;
+    handles.add(handle.toLowerCase());
+    if (BigInt(id) <= POOL_FLOOR) {
+      stop(`selftest: posts[${index}] id ${id} is not above the pool floor ${POOL_FLOOR}`);
+    }
+    if (ids.has(id)) {
+      stop(`selftest: posts[${index}] repeats the status id of an earlier entry`);
+    }
+    ids.add(id);
+  }
+  if (handles.size !== 1) {
+    stop(`selftest: handles differ across the four posts: ${[...handles].sort().join(", ")}`);
+  }
+  console.error(
+    `selftest: ok (${entries.length} posts, @${[...handles][0]}, all ids above the pool floor, no duplicates)`,
+  );
+}
+
+emitAudit(auditEntryParameters(sourceDir, targetDir));
+
+const listPath = join(sourceDir, LIST_NAME);
+let rawBytes: Buffer;
+try {
+  rawBytes = readFileSync(listPath);
+} catch (error) {
+  stop(`cannot read ${LIST_NAME} from ${sourceDir}: ${(error as Error).message}`);
+}
+
+if (rawBytes.length > MAX_LIST_BYTES) {
+  stop(`${LIST_NAME} is ${rawBytes.length} bytes; the ceiling is ${MAX_LIST_BYTES}`);
+}
+if (rawBytes.length === 0) {
+  stop(`${LIST_NAME} is empty; publish the posts and list their addresses first`);
+}
+
+let document: unknown;
+try {
+  document = JSON.parse(rawBytes.toString("utf8"));
+} catch (error) {
+  stop(`${LIST_NAME} is not valid JSON: ${(error as Error).message}`);
+}
+
+if (typeof document !== "object" || document === null || Array.isArray(document)) {
+  stop(`${LIST_NAME} must be one JSON object holding a "posts" list`);
+}
+
+for (const key of Object.keys(document as Record<string, unknown>)) {
+  if (key !== "posts") {
+    stop(`${LIST_NAME} holds an unexpected key "${key}"; only "posts" belongs there`);
+  }
+}
+
+const listed = (document as { posts?: unknown }).posts;
+if (!Array.isArray(listed)) {
+  stop(`${LIST_NAME} must hold a "posts" list of X status addresses`);
+}
+if (listed.length === 0) {
+  stop(`${LIST_NAME} names no posts; publish the posts before submitting`);
+}
+if (listed.length > MAX_ENTRIES) {
+  stop(`${LIST_NAME} names ${listed.length} posts; this bounty takes at most ${MAX_ENTRIES}`);
+}
+
+if (process.argv.slice(2).includes("--selftest")) {
+  runSelftest(listed);
+  process.exit(0);
+}
+
+emitAudit(auditRawDocument(rawBytes, document));
+
+const checked = checkList(listed);
+emitAudit(auditDigest(checked));
+for (const post of checked.posts) {
+  for (const note of post.notes) {
+    console.error(`posts[${post.position}] note: ${note}`);
+  }
+}
+
+for (const note of orderingNotes(checked)) {
+  console.error(`ordering note: ${note}`);
+}
+
+mkdirSync(targetDir, { recursive: true });
+writeFileSync(join(targetDir, LIST_NAME), rawBytes);
+emitAudit(auditCopy(rawBytes, join(targetDir, LIST_NAME)));
+console.log(summaryLine(checked, rawBytes.length));

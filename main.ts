@@ -579,6 +579,95 @@ function auditIdArithmetic(list: CheckedList): string[] {
   return lines;
 }
 
+// ---- Fourth audit pass: round-trip rebuild + chronology ----
+//
+// (a) Round-trip rebuild. The manual re-parse read each address apart;
+// this pass puts it back together. From the pieces the earlier passes
+// agreed on — scheme, host, handle, the word "status", the id — it
+// rebuilds the address string and demands byte equality with the raw
+// entry in POSTS.json. Any silent normalisation by any parser (a
+// folded case, a dropped slash, a re-encoded character) breaks the
+// equality and stops the run. The handle's exact letter case must also
+// be identical across all four entries: X handles are case-insensitive,
+// but one entrant spelling their own handle two ways in one list is a
+// sign the list was assembled from different sources.
+//
+// (b) Chronology report. The list is written in pool-exposure order,
+// not time order, which is fine for scoring but worth stating plainly.
+// This pass ranks the posts by their snowflake-decoded creation times,
+// prints the mapping from list position to chronological rank, and
+// reports the margins: how long after the window opened the first
+// post landed, and how long before it closes the last one did. Wide
+// margins mean no post sits near a boundary where a clock disagreement
+// could move it outside the window.
+//
+// Stderr only, like every audit pass; the stdout summary never changes.
+
+function auditRoundTrip(list: CheckedList, rawEntries: unknown[]): string[] {
+  const lines: string[] = [];
+  let exactHandle: string | null = null;
+  for (let index = 0; index < rawEntries.length; index += 1) {
+    const raw = rawEntries[index];
+    if (typeof raw !== "string") {
+      stop(`audit: posts[${index}] is not a string in the round-trip rebuild`);
+    }
+    const checked = list.posts[index];
+    const rebuilt = `https://x.com/${checked.account}/status/${checked.statusId}`;
+    if (rebuilt !== raw) {
+      stop(
+        `audit: posts[${index}] does not round-trip: listed "${raw}", rebuilt "${rebuilt}"; ` +
+          "list the plain canonical spelling",
+      );
+    }
+    if (exactHandle === null) {
+      exactHandle = checked.account;
+    } else if (checked.account !== exactHandle) {
+      stop(
+        `audit: posts[${index}] spells the handle "${checked.account}" where earlier entries ` +
+          `spell it "${exactHandle}"; one list, one spelling`,
+      );
+    }
+    lines.push(`posts[${index}] round-trips byte for byte (${rebuilt.length} characters)`);
+  }
+  lines.push(`round-trip ok (${rawEntries.length} addresses rebuilt identically, handle spelled "${exactHandle}" throughout)`);
+  return lines;
+}
+
+function auditChronology(list: CheckedList): string[] {
+  const lines: string[] = [];
+  const stamped = list.posts.map((post) => ({
+    position: post.position,
+    statusId: post.statusId,
+    createdMs: decodeSnowflakeMs(post.statusId),
+  }));
+  const chronological = [...stamped].sort((a, b) => a.createdMs - b.createdMs);
+  for (let rank = 0; rank < chronological.length; rank += 1) {
+    const entry = chronological[rank];
+    lines.push(
+      `chronological rank ${rank}: posts[${entry.position}] at ${isoOf(entry.createdMs)}`,
+    );
+  }
+  const first = chronological[0];
+  const last = chronological[chronological.length - 1];
+  const openMarginSeconds = Math.round((first.createdMs - WINDOW_OPEN_MS) / 1000);
+  const closeMarginSeconds = Math.round((WINDOW_CLOSE_MS - last.createdMs) / 1000);
+  if (openMarginSeconds < 0 || closeMarginSeconds < 0) {
+    stop("audit: chronology margins went negative; a post sits outside the window");
+  }
+  lines.push(
+    `margins ok (first post ${openMarginSeconds} seconds after opening, ` +
+      `last post ${closeMarginSeconds} seconds before closing)`,
+  );
+  const listOrder = stamped.map((entry) => entry.position).join(",");
+  const timeOrder = chronological.map((entry) => entry.position).join(",");
+  if (listOrder === timeOrder) {
+    lines.push("list order is chronological order");
+  } else {
+    lines.push(`list order (${listOrder}) differs from chronological order (${timeOrder}); scoring reads the list as written`);
+  }
+  return lines;
+}
+
 emitAudit(auditEntryParameters(sourceDir, targetDir));
 
 const listPath = join(sourceDir, LIST_NAME);
@@ -636,6 +725,8 @@ emitAudit(auditDigest(checked));
 emitAudit(auditWindow(checked));
 emitAudit(auditManualReparse(checked, listed));
 emitAudit(auditIdArithmetic(checked));
+emitAudit(auditRoundTrip(checked, listed));
+emitAudit(auditChronology(checked));
 for (const post of checked.posts) {
   for (const note of post.notes) {
     console.error(`posts[${post.position}] note: ${note}`);

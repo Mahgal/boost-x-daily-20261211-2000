@@ -410,6 +410,175 @@ function runSelftest(entries: unknown[]): void {
   );
 }
 
+// ---- Third audit pass: snowflake window + manual re-parse ----
+//
+// Two more independent angles on the same list, written 2026-12-12.
+//
+// (a) Snowflake window audit. An X status id is a snowflake: its high
+// bits carry the creation time in milliseconds since X's own epoch
+// (1288834974657, 2010-11-04). Shifting the id right by 22 bits and
+// adding that epoch recovers when the post was created, without asking
+// the network. This bounty only counts posts made inside its window,
+// 2026-12-11T20:00:00Z to 2026-12-12T20:00:00Z, so each listed id is
+// decoded and checked against those bounds. A post listed by mistake
+// from an earlier round decodes outside the window and stops the run
+// here instead of failing silently at scoring time.
+//
+// (b) Manual re-parse. The first pass trusts the URL parser. This pass
+// re-reads each raw address string by hand — find the scheme separator,
+// split the remainder on slashes, compare the pieces against what the
+// first pass concluded — and scans every character against the small
+// alphabet a bare status address may use. If the two readings ever
+// disagree, the list is refused. Percent-escapes, uppercase scheme or
+// host letters, and any character outside the alphabet are refused too:
+// the delivered file should hold the plainest possible spelling.
+//
+// Both audits print to stderr only; the stdout summary never changes.
+
+const SNOWFLAKE_EPOCH_MS = 1288834974657n;
+const WINDOW_OPEN_MS = Date.UTC(2026, 11, 11, 20, 0, 0);
+const WINDOW_CLOSE_MS = Date.UTC(2026, 11, 12, 20, 0, 0);
+const ADDRESS_ALPHABET = /^[A-Za-z0-9:\/._-]+$/;
+
+function decodeSnowflakeMs(statusId: string): number {
+  const shifted = BigInt(statusId) >> 22n;
+  return Number(shifted + SNOWFLAKE_EPOCH_MS);
+}
+
+function isoOf(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function auditWindow(list: CheckedList): string[] {
+  const lines: string[] = [];
+  let earliest = Number.POSITIVE_INFINITY;
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const post of list.posts) {
+    const createdMs = decodeSnowflakeMs(post.statusId);
+    if (createdMs < WINDOW_OPEN_MS) {
+      stop(
+        `audit: posts[${post.position}] id ${post.statusId} decodes to ${isoOf(createdMs)}, ` +
+          `before this bounty opened at ${isoOf(WINDOW_OPEN_MS)}`,
+      );
+    }
+    if (createdMs > WINDOW_CLOSE_MS) {
+      stop(
+        `audit: posts[${post.position}] id ${post.statusId} decodes to ${isoOf(createdMs)}, ` +
+          `after this bounty closes at ${isoOf(WINDOW_CLOSE_MS)}`,
+      );
+    }
+    if (createdMs < earliest) {
+      earliest = createdMs;
+    }
+    if (createdMs > latest) {
+      latest = createdMs;
+    }
+    lines.push(`posts[${post.position}] created ${isoOf(createdMs)} (snowflake decode, inside the window)`);
+  }
+  if (list.posts.length > 1) {
+    const spanSeconds = Math.round((latest - earliest) / 1000);
+    lines.push(`window audit ok (${list.posts.length} posts span ${spanSeconds} seconds, all inside the bounty window)`);
+  } else {
+    lines.push("window audit ok (single post inside the bounty window)");
+  }
+  return lines;
+}
+
+interface ManualAddress {
+  scheme: string;
+  host: string;
+  segments: string[];
+}
+
+function manualSplit(address: string, position: number): ManualAddress {
+  const separator = address.indexOf("://");
+  if (separator <= 0) {
+    stop(`audit: posts[${position}] has no scheme separator in the manual re-parse`);
+  }
+  const scheme = address.slice(0, separator);
+  const rest = address.slice(separator + 3);
+  const slash = rest.indexOf("/");
+  if (slash <= 0) {
+    stop(`audit: posts[${position}] has no path after the host in the manual re-parse`);
+  }
+  const host = rest.slice(0, slash);
+  const path = rest.slice(slash + 1);
+  const segments = path.split("/");
+  for (const segment of segments) {
+    if (segment.length === 0) {
+      stop(`audit: posts[${position}] holds an empty path segment (double slash or trailing slash)`);
+    }
+  }
+  return { scheme, host, segments };
+}
+
+function auditManualReparse(list: CheckedList, rawEntries: unknown[]): string[] {
+  const lines: string[] = [];
+  for (let index = 0; index < rawEntries.length; index += 1) {
+    const raw = rawEntries[index];
+    if (typeof raw !== "string") {
+      stop(`audit: posts[${index}] is not a string in the manual re-parse`);
+    }
+    if (!ADDRESS_ALPHABET.test(raw)) {
+      stop(`audit: posts[${index}] uses a character outside the bare-address alphabet`);
+    }
+    if (raw.includes("%")) {
+      stop(`audit: posts[${index}] holds a percent-escape; list the plain spelling`);
+    }
+    const manual = manualSplit(raw, index);
+    if (manual.scheme !== "https") {
+      stop(`audit: posts[${index}] scheme reads "${manual.scheme}" in the manual re-parse, expected https`);
+    }
+    if (manual.host !== manual.host.toLowerCase()) {
+      stop(`audit: posts[${index}] host "${manual.host}" is not lowercase in the manual re-parse`);
+    }
+    if (manual.host !== "x.com") {
+      stop(`audit: posts[${index}] host reads "${manual.host}" in the manual re-parse, expected x.com`);
+    }
+    if (manual.segments.length !== 3) {
+      stop(`audit: posts[${index}] has ${manual.segments.length} path segments in the manual re-parse, expected 3`);
+    }
+    const [handle, route, id] = manual.segments;
+    if (route !== "status") {
+      stop(`audit: posts[${index}] middle segment reads "${route}" in the manual re-parse, expected status`);
+    }
+    const checked = list.posts[index];
+    if (handle.toLowerCase() !== checked.account.toLowerCase()) {
+      stop(`audit: posts[${index}] handle disagrees between passes ("${handle}" vs "${checked.account}")`);
+    }
+    if (id !== checked.statusId) {
+      stop(`audit: posts[${index}] status id disagrees between passes ("${id}" vs "${checked.statusId}")`);
+    }
+    lines.push(`posts[${index}] manual re-parse agrees (https, x.com, @${handle}, status ${id})`);
+  }
+  lines.push(`manual re-parse ok (${rawEntries.length} addresses, two readings agree on every field)`);
+  return lines;
+}
+
+function auditIdArithmetic(list: CheckedList): string[] {
+  const lines: string[] = [];
+  const widths = new Set<number>();
+  for (const post of list.posts) {
+    widths.add(post.statusId.length);
+    if (BigInt(post.statusId) <= POOL_FLOOR) {
+      stop(`audit: posts[${post.position}] id ${post.statusId} is not above the pool floor`);
+    }
+  }
+  if (widths.size !== 1) {
+    stop(`audit: status ids have mixed widths (${[...widths].sort().join(", ")} digits); one round's posts share a width`);
+  }
+  const times = list.posts.map((post) => decodeSnowflakeMs(post.statusId)).sort((a, b) => a - b);
+  for (let index = 1; index < times.length; index += 1) {
+    const gapSeconds = Math.round((times[index] - times[index - 1]) / 1000);
+    if (gapSeconds < 0) {
+      stop("audit: sorted creation times still descend; the snowflake decode is broken");
+    }
+    lines.push(`gap between consecutive posts ${index - 1} and ${index}: ${gapSeconds} seconds`);
+  }
+  lines.push(`id arithmetic ok (all ids ${[...widths][0]} digits, all above the pool floor)`);
+  return lines;
+}
+
 emitAudit(auditEntryParameters(sourceDir, targetDir));
 
 const listPath = join(sourceDir, LIST_NAME);
@@ -464,6 +633,9 @@ emitAudit(auditRawDocument(rawBytes, document));
 
 const checked = checkList(listed);
 emitAudit(auditDigest(checked));
+emitAudit(auditWindow(checked));
+emitAudit(auditManualReparse(checked, listed));
+emitAudit(auditIdArithmetic(checked));
 for (const post of checked.posts) {
   for (const note of post.notes) {
     console.error(`posts[${post.position}] note: ${note}`);

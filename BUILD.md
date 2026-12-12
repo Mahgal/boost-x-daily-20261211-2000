@@ -23,7 +23,7 @@ Each post's topic sentence is written from its pool post's own facts; texts are 
 
 ## Repository and local verification
 
-- main.ts, POSTS.json, README.md, LICENSE, pool.md, .makefun/owner.json and this BUILD.md written in this session (main.ts written fresh here, audit design as the previous rounds: 1-4 distinct bare https status URLs, one account, no query/fragment/placeholder, second independent audit pass, --selftest mode).
+- main.ts, POSTS.json, README.md, LICENSE, pool.md, .makefun/owner.json and this BUILD.md written in this session (main.ts written fresh here, audit design as the previous rounds: 1-4 distinct bare https status URLs, one account, no query/fragment/placeholder, second independent audit pass, --selftest mode; plus a third pass written this session: snowflake-decoded creation times checked against the bounty window — decoded 01:36:59Z–01:43:38Z, matching the FxTwitter readback — and a hand-rolled re-parse cross-checked against the URL-parser pass).
 - Determinism: two local runs, identical output bytes, output equal to POSTS.json, selftest pass (recorded in the parent report).
 
 ## Kit check and bundle
